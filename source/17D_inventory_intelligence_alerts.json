@@ -1,0 +1,240 @@
+{
+  "name": "17D - Inventory Intelligence & Alerts",
+  "nodes": [
+    {
+      "id": "0107b66f-1e56-48a2-8023-a3e451e44f46",
+      "name": "Schedule (every 4h)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "a158d865-0785-4ba7-b62d-7b76cdce13a8",
+      "name": "Manual Inventory Audit",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        260,
+        400
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "81030f79-3b52-4cf6-8493-1125730ac242",
+      "name": "Exec Trigger (from 17A)",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        520,
+        600
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "ce969a0f-baeb-4748-a2ac-d70394e98b6e",
+      "name": "Fetch Inventory + 30d Sales",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        780,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT p.store_id,p.product_id,p.sku,p.name,p.supplier,p.stock_on_hand,p.reserved_stock,\n (p.stock_on_hand-p.reserved_stock) AS available_stock,p.reorder_threshold,p.safety_stock,p.max_stock,p.lead_time_days,\n s.units_30d, (SELECT count(*) FROM orders WHERE store_id=p.store_id AND order_date>now()-interval '30 days') AS orders_30d\nFROM products p LEFT JOIN (SELECT oi.store_id,oi.sku,sum(oi.quantity) units_30d FROM order_items oi JOIN orders o USING(store_id,order_id)\n WHERE o.order_date>now()-interval '30 days' AND o.lifecycle_state NOT IN ('CANCELLED','PAYMENT_FAILED') GROUP BY 1,2) s ON s.store_id=p.store_id AND s.sku=p.sku\nWHERE p.status='active'",
+        "options": {
+          "queryReplacement": "={{ [] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED",
+          "name": "Postgres - Store DB"
+        }
+      },
+      "alwaysOutputData": false,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "08b6c4ba-194e-4551-8221-69236f82ca90",
+      "name": "Classify & Recommend (deterministic)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        300
+      ],
+      "parameters": {
+        "jsCode": "\nconst out=[]; const today=new Date().toISOString().slice(0,10);\nfor (const {json:r} of $input.all()) {\n  const avail=r.available_stock, thr=r.reorder_threshold, safety=r.safety_stock;\n  let status='IN_STOCK';\n  if (avail<=0) status='OUT_OF_STOCK'; else if (avail<=safety) status='CRITICAL_STOCK'; else if (avail<=thr) status='LOW_STOCK';\n  else if (r.max_stock && r.stock_on_hand>r.max_stock) status='OVERSTOCKED';\n  if (status==='IN_STOCK') continue;\n  const hasSales = r.units_30d!==null && Number(r.units_30d)>0;\n  const avgDaily = hasSales ? Number(r.units_30d)/30 : null;   // null when no history: never invented\n  const days = avgDaily ? +(Math.max(avail,0)/avgDaily).toFixed(1) : null;\n  const qty = (avgDaily && status!=='OVERSTOCKED') ? Math.ceil(Math.max(0, avgDaily*(r.lead_time_days+7)+safety-avail)) : null;\n  const priority = {OUT_OF_STOCK:'CRITICAL',CRITICAL_STOCK:'HIGH',LOW_STOCK:'MEDIUM',OVERSTOCKED:'LOW'}[status];\n  out.push({json:{store_id:r.store_id,product_id:r.product_id,sku:r.sku,name:r.name,supplier:r.supplier,stock_status:status,current_stock:r.stock_on_hand,\n    available_stock:avail,reorder_threshold:thr,average_daily_sales:avgDaily,estimated_stockout_days:days,recommended_reorder_quantity:qty,\n    reason: hasSales?'Based on 30-day sales and lead time':'No sales history; manual decision required',priority,requires_approval:true,\n    dedupe_key:`${r.store_id}:${status}:${r.sku}:${today}`}});\n}\nreturn out;\n"
+      }
+    },
+    {
+      "id": "f18ca093-b02c-4575-ade5-30aa9357f506",
+      "name": "Dedupe & Store Alert",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1300,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO alerts (store_id,alert_type,entity_id,priority,payload,dedupe_key) VALUES ($1,$2,$3,$4,$5::jsonb,$6) ON CONFLICT (dedupe_key) DO NOTHING RETURNING payload",
+        "options": {
+          "queryReplacement": "={{ [$json.store_id,$json.stock_status,$json.sku,$json.priority,JSON.stringify($json),$json.dedupe_key] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED",
+          "name": "Postgres - Store DB"
+        }
+      },
+      "alwaysOutputData": false,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "09e53185-26b8-4701-92b9-6c1bee9c51b2",
+      "name": "Format Alert Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        300
+      ],
+      "parameters": {
+        "jsCode": "\nconst items=$input.all().map(i=>i.json.payload).sort((a,b)=>['CRITICAL','HIGH','MEDIUM','LOW'].indexOf(a.priority)-['CRITICAL','HIGH','MEDIUM','LOW'].indexOf(b.priority));\nconst lines=items.map(p=>`*${p.stock_status}* ${p.name} (SKU ${p.sku}) | on hand ${p.current_stock}, available ${p.available_stock}, threshold ${p.reorder_threshold} | supplier ${p.supplier||'n/a'} | suggested reorder ${p.recommended_reorder_quantity ?? 'n/a (needs manual review)'} | priority ${p.priority} | PO requires approval`);\nreturn [{json:{text:'INVENTORY ALERTS\\n'+lines.join('\\n')}}];\n"
+      }
+    },
+    {
+      "id": "2f3e4ae2-9155-4e91-8a28-93a4d90668b2",
+      "name": "Send Slack Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1820,
+        300
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "REPLACE_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "={{ $json.text }}"
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_SLACK_CRED",
+          "name": "Slack - Alerts"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule (every 4h)": {
+      "main": [
+        [
+          {
+            "node": "Fetch Inventory + 30d Sales",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Inventory Audit": {
+      "main": [
+        [
+          {
+            "node": "Fetch Inventory + 30d Sales",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Exec Trigger (from 17A)": {
+      "main": [
+        [
+          {
+            "node": "Fetch Inventory + 30d Sales",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Inventory + 30d Sales": {
+      "main": [
+        [
+          {
+            "node": "Classify & Recommend (deterministic)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify & Recommend (deterministic)": {
+      "main": [
+        [
+          {
+            "node": "Dedupe & Store Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dedupe & Store Alert": {
+      "main": [
+        [
+          {
+            "node": "Format Alert Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Alert Message": {
+      "main": [
+        [
+          {
+            "node": "Send Slack Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "REPLACE_17M_ID"
+  },
+  "active": false
+}

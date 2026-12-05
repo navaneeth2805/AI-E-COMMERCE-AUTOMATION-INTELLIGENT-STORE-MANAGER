@@ -1,0 +1,99 @@
+{
+  "name": "17M - Error Handling & Monitoring",
+  "nodes": [
+    {
+      "id": "ca18fbb6-3779-486c-9235-e558f4fb45de",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "d3540361-b7f7-479c-b651-188e4d606f6b",
+      "name": "Store Error",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        260,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO error_logs (workflow_id,execution_id,error_type,message) VALUES ($1,$2,$3,$4)",
+        "options": {
+          "queryReplacement": "={{ [$json.workflow.name,$json.execution.id,$json.execution.error?.name||'ERROR',($json.execution.error?.message||'').slice(0,1000)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED",
+          "name": "Postgres - Store DB"
+        }
+      },
+      "alwaysOutputData": false,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "e1f5c6e5-857d-4c98-9933-b865a00ecb3f",
+      "name": "Alert Admin",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        520,
+        300
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "REPLACE_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "=Workflow failure: {{ $('Error Trigger').first().json.workflow.name }} (execution {{ $('Error Trigger').first().json.execution.id }}). Details in error_logs."
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_SLACK_CRED",
+          "name": "Slack - Alerts"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Store Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store Error": {
+      "main": [
+        [
+          {
+            "node": "Alert Admin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "REPLACE_17M_ID"
+  },
+  "active": false
+}

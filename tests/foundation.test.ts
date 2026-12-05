@@ -1,0 +1,22 @@
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+process.env.DATA_DIR = mkdtempSync(join(tmpdir(), 'relay-foundation-'));
+const auth = await import('../server/auth.ts');
+const { db, addStore } = await import('../server/db.ts');
+after(() => { db.close(); rmSync(process.env.DATA_DIR!, { recursive: true, force: true }); });
+test('registration, session, second store, wrong password, tenant and role checks', () => {
+    const b = { name: 'Ana', organization: 'Acme', email: 'ana@example.test', password: 'long-password-1' };
+    const a = auth.register(b), other = auth.register({ ...b, email: 'other@example.test' });
+    assert.equal(auth.login(b).uid, a.uid);
+    assert.throws(() => auth.login({ ...b, password: 'wrong' }));
+    const user = auth.session(auth.makeSession(a.uid, a.org))!;
+    assert.equal(user.role, 'Owner');
+    const store = addStore(a.org, { name: 'Berlin', currency: 'EUR' });
+    assert.equal(auth.storeFor(user, store).currency, 'EUR');
+    assert.throws(() => auth.storeFor(user, other.store));
+    assert.throws(() => auth.permission({ ...user, role: 'Viewer' }, ['Owner']));
+    assert.equal(auth.workspace(user).stores.length, 2);
+});

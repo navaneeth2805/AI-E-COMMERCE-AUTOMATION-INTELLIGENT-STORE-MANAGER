@@ -1,0 +1,19 @@
+services:
+  relay:
+    build: .
+    ports:
+      - "127.0.0.1:4173:4173"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 4173
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://127.0.0.1:4173}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      CONNECTOR_ORIGINS: ${CONNECTOR_ORIGINS:-}
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      LOCAL_MAIL_PREVIEW: ${LOCAL_MAIL_PREVIEW:-false}
+    volumes:
+      - relay_data:/app/data
+volumes:
+  relay_data: {}

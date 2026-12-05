@@ -1,0 +1,1 @@
+CREATE TABLE sync_sources(store_id TEXT PRIMARY KEY REFERENCES stores ON DELETE CASCADE,provider TEXT NOT NULL,endpoint TEXT NOT NULL);

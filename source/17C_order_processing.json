@@ -1,0 +1,415 @@
+{
+  "name": "17C - Order Processing Automation",
+  "nodes": [
+    {
+      "id": "88fbe92e-b02c-4338-9359-86ac116e7e12",
+      "name": "Execute Workflow Trigger",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "8e32913a-e688-41d2-8811-c62c16c1e728",
+      "name": "Validate Order Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        300
+      ],
+      "parameters": {
+        "jsCode": "\nconst p = $input.first().json.payload || {}; const o = p.order || p;\nconst errs = [];\nif (!o.order_id) errs.push('missing order_id');\nif (!Array.isArray(o.items) || !o.items.length) errs.push('no items');\n(o.items||[]).forEach((i,k)=>{ if(!i.sku||!(i.quantity>0)) errs.push('bad item '+k); });\nreturn [{json:{store_id:$input.first().json.store_id, order:o, errors:errs, valid:errs.length===0}}];\n"
+      }
+    },
+    {
+      "id": "a0a7bc0e-af19-4549-94bb-a7db4b56f0dd",
+      "name": "Payload Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        520,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "83027028-9dd2-4820-a27f-489b3c2ce37a",
+      "name": "Upsert Order (PENDING)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        780,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO orders (store_id,order_id,customer_id,order_date,total,currency,payment_status,lifecycle_state,raw)\nVALUES ($1,($2::jsonb)->>'order_id',($2::jsonb)->>'customer_id',COALESCE((($2::jsonb)->>'order_date')::timestamptz,now()),(($2::jsonb)->>'total')::numeric,($2::jsonb)->>'currency','UNVERIFIED','PENDING',$2::jsonb)\nON CONFLICT (store_id,order_id) DO UPDATE SET raw=EXCLUDED.raw, updated_at=now() RETURNING order_id",
+        "options": {
+          "queryReplacement": "={{ [$json.store_id, JSON.stringify($json.order)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED",
+          "name": "Postgres - Store DB"
+        }
+      },
+      "alwaysOutputData": false,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "56e019a6-3866-4d65-9c6d-c895bdfc078a",
+      "name": "Verify Payment via Store API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1040,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.STORE_API_BASE }}/orders/{{ $('Validate Order Payload').first().json.order.order_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_STORE_API_CRED",
+          "name": "Store API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "b9407554-bf76-43ef-bd18-a896aefa305a",
+      "name": "Payment Verified?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1300,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "loose"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "1",
+              "leftValue": "={{ $json.payment_status }}",
+              "rightValue": "paid",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "bbf5043c-8756-4bf5-be5e-c54d6633f1c7",
+      "name": "Reserve Stock & Confirm Payment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1560,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH o AS (SELECT $1::text AS sid, $2::jsonb AS j),\nitems AS (SELECT (i->>'sku') sku, (i->>'quantity')::int qty FROM o, jsonb_array_elements(o.j->'items') i),\nchk AS (SELECT bool_and(p.stock_on_hand-p.reserved_stock >= items.qty) ok FROM items JOIN products p ON p.store_id=(SELECT sid FROM o) AND p.sku=items.sku HAVING count(*)=(SELECT count(*) FROM items)),\nupd AS (UPDATE products p SET reserved_stock=p.reserved_stock+items.qty, updated_at=now() FROM items WHERE p.store_id=(SELECT sid FROM o) AND p.sku=items.sku AND (SELECT ok FROM chk) IS TRUE RETURNING p.sku),\nord AS (UPDATE orders SET payment_status='paid', lifecycle_state='PAYMENT_CONFIRMED', updated_at=now() WHERE store_id=(SELECT sid FROM o) AND order_id=(SELECT j->>'order_id' FROM o) AND (SELECT ok FROM chk) IS TRUE RETURNING order_id)\nSELECT COALESCE((SELECT ok FROM chk),false) AS stock_ok, (SELECT count(*) FROM upd) AS reserved_lines",
+        "options": {
+          "queryReplacement": "={{ [$('Validate Order Payload').first().json.store_id, JSON.stringify($('Validate Order Payload').first().json.order)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED",
+          "name": "Postgres - Store DB"
+        }
+      },
+      "alwaysOutputData": false,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "d78782d2-2631-4f7e-9a77-893eba7b3dbd",
+      "name": "Stock OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1820,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "loose"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "1",
+              "leftValue": "={{ $json.stock_ok }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "7c03d06a-9e4c-47f0-88a8-d73f61ed48b4",
+      "name": "Send Confirmation Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        2080,
+        300
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.STORE_FROM_EMAIL }}",
+        "toEmail": "={{ $('Validate Order Payload').first().json.order.customer_email }}",
+        "subject": "=Order {{ $('Validate Order Payload').first().json.order.order_id }} confirmed",
+        "emailFormat": "text",
+        "text": "=Thanks for your order. Your payment has been confirmed and we are preparing it."
+      },
+      "credentials": {
+        "smtp": {
+          "id": "REPLACE_SMTP_CRED",
+          "name": "SMTP"
+        }
+      }
+    },
+    {
+      "id": "ad4716d3-bf7f-49e4-8b52-5053cfbd566c",
+      "name": "Create Exception",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2340,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO exceptions (store_id,entity_type,entity_id,reason,original) VALUES ($1,'order',$2,$3,$4::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [$('Validate Order Payload').first().json.store_id,$('Validate Order Payload').first().json.order.order_id,$json.reason||'validation/payment/stock failure',JSON.stringify($('Validate Order Payload').first().json.order)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED",
+          "name": "Postgres - Store DB"
+        }
+      },
+      "alwaysOutputData": false,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "2618e6eb-3978-4365-b416-1706f7ee8062",
+      "name": "Notify Admin",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        2600,
+        300
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "REPLACE_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "=Order exception: {{ $('Validate Order Payload').first().json.order.order_id || 'unknown' }} needs review (payment unverified, invalid payload, or insufficient stock)."
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_SLACK_CRED",
+          "name": "Slack - Alerts"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Execute Workflow Trigger": {
+      "main": [
+        [
+          {
+            "node": "Validate Order Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Order Payload": {
+      "main": [
+        [
+          {
+            "node": "Payload Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payload Valid?": {
+      "main": [
+        [
+          {
+            "node": "Upsert Order (PENDING)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create Exception",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Order (PENDING)": {
+      "main": [
+        [
+          {
+            "node": "Verify Payment via Store API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Payment via Store API": {
+      "main": [
+        [
+          {
+            "node": "Payment Verified?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create Exception",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payment Verified?": {
+      "main": [
+        [
+          {
+            "node": "Reserve Stock & Confirm Payment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create Exception",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reserve Stock & Confirm Payment": {
+      "main": [
+        [
+          {
+            "node": "Stock OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stock OK?": {
+      "main": [
+        [
+          {
+            "node": "Send Confirmation Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create Exception",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Exception": {
+      "main": [
+        [
+          {
+            "node": "Notify Admin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "REPLACE_17M_ID"
+  },
+  "active": false
+}
